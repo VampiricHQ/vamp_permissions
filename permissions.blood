@@ -1,0 +1,110 @@
+namespace vamp_permissions
+
+/// Resolve membership and roles from trusted application state on each operation.
+@derive(Copy, Eq)
+pub struct Actor {
+    pub id: u64
+    pub tenant: u64
+    pub active: bool
+}
+
+@derive(Copy, Eq)
+pub struct Record {
+    pub tenant: u64
+    pub owner: u64
+}
+
+@derive(Copy, Eq)
+pub enum Reach { Owned, Tenant }
+
+/// Each rule names one action and one subject. The "manage" action covers all operations.
+pub enum Rule {
+    Allow(str, str, Reach)
+    Deny(str, str, Reach)
+}
+
+@derive(Copy, Eq)
+pub struct Denied {}
+
+/// All three predicates require both a matching tenant and a positive owner ID.
+@derive(Copy, Eq)
+pub enum Ownership { Any, Only(u64), Except(u64) }
+
+@derive(Copy, Eq)
+pub struct Scope {
+    pub tenant: u64
+    pub ownership: Ownership
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' { continue }
+        if i == 0 || (b != '_' && !std.text.is_ascii_digit(b)) { return false }
+    }
+    true
+}
+
+priv fn matches(rule: Rule, action: str, subject: str) -> Option<bool> {
+    match rule {
+        .Allow(verb, resource, _) | .Deny(verb, resource, _) => {
+            if !valid_name(verb) || !valid_name(resource) { return .None }
+            .Some((verb == "manage" || action == verb) && subject == resource)
+        },
+    }
+}
+
+/// Compile one operation to a tenant and owner predicate before lookup.
+/// A malformed declaration invalidates the entire policy. A denial always takes precedence.
+pub fn scope_for(actor: Actor, rules: [Rule], action: str, subject: str) -> Option<Scope> {
+    if !actor.active || actor.id == 0 || actor.tenant == 0 || action == "manage" ||
+        !valid_name(action) || !valid_name(subject) { return .None }
+    let allow_owned = false
+    let allow_tenant = false
+    let deny_owned = false
+    for rule in rules {
+        if !(matches(rule, action, subject) ?? return .None) { continue }
+        match rule {
+            .Allow(_, _, .Owned) => { allow_owned = true },
+            .Allow(_, _, .Tenant) => { allow_tenant = true },
+            .Deny(_, _, .Owned) => { deny_owned = true },
+            .Deny(_, _, .Tenant) => { return .None },
+        }
+    }
+    if allow_tenant {
+        let ownership: Ownership = if deny_owned { .Except(actor.id) } else { .Any }
+        return .Some(.{ tenant: actor.tenant, ownership })
+    }
+    if allow_owned && !deny_owned { return .Some(.{ tenant: actor.tenant, ownership: .Only(actor.id) }) }
+    .None
+}
+
+pub fn Scope.contains(allowed: Scope, record: Record) -> bool {
+    if record.tenant != allowed.tenant || record.tenant == 0 || record.owner == 0 { return false }
+    match allowed.ownership {
+        .Any => true,
+        .Only(owner) => record.owner == owner,
+        .Except(owner) => record.owner != owner,
+    }
+}
+
+pub fn can(actor: Actor, rules: [Rule], action: str, subject: str, record: Record) -> bool {
+    let allowed = scope_for(actor, rules, action, subject) ?? return false
+    allowed.contains(record)
+}
+
+pub fn authorize(actor: Actor, rules: [Rule], action: str, subject: str, record: Record) fails { Denied } {
+    if !can(actor, rules, action, subject, record) { fail Denied {} }
+}
+
+/// For an already loaded collection. Use scope_for to constrain persistent queries before paging.
+pub fn accessible_by<T: std.Clone>(actor: Actor, rules: [Rule], action: str, subject: str,
+    rows: [T], record: (T) -> Record) -> Vec<T> {
+    let visible: Vec<T> = []
+    let allowed = scope_for(actor, rules, action, subject) ?? return visible
+    for row in rows {
+        if allowed.contains(record(row)) { visible.push(row.clone()) }
+    }
+    visible
+}

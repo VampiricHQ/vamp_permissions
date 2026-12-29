@@ -1,0 +1,100 @@
+namespace vamp_permissions
+
+priv fn editor() -> Actor { Actor { id: 11, tenant: 7, active: true } }
+priv fn mine() -> Record { Record { tenant: 7, owner: 11 } }
+priv fn theirs() -> Record { Record { tenant: 7, owner: 12 } }
+
+test "every operation needs a matching action, subject and current actor" {
+    let rules: Vec<Rule> = [.Allow("read", "event", .Tenant)]
+    assert (try authorize(editor(), rules, "read", "event", theirs())) is .Ok(_)
+    assert (try authorize(editor(), rules, "read", "invoice", mine())) is .Err(_)
+    assert !can(editor(), rules, "download", "event", mine())
+    assert !can(editor(), [], "read", "event", mine())
+    assert !can(editor(), [.Deny("update", "event", .Owned)], "read", "event", mine())
+    for actor in [Actor { id: 0, tenant: 7, active: true }, Actor { id: 11, tenant: 0, active: true },
+        Actor { id: 11, tenant: 7, active: false }] {
+        assert scope_for(actor, rules, "read", "event") is .None
+        assert !can(actor, rules, "read", "event", mine())
+    }
+}
+
+test "tenant management never crosses a tenant or includes missing IDs" {
+    let rules: Vec<Rule> = [.Allow("manage", "event", .Tenant)]
+    for action in ["read", "create", "update", "destroy", "check_in", "deliver"] {
+        assert can(editor(), rules, action, "event", theirs())
+        assert !can(editor(), rules, action, "ticket", mine())
+        for wrong in [Record { tenant: 8, owner: 11 }, Record { tenant: 0, owner: 11 },
+            Record { tenant: 7, owner: 0 }] {
+            assert !can(editor(), rules, action, "event", wrong)
+        }
+    }
+}
+
+test "an owner grant alone scopes lookups before the model reads a row" {
+    let rules: Vec<Rule> = [.Allow("update", "event", .Owned)]
+    let visible = scope_for(editor(), rules, "update", "event") ?? fail Denied {}
+    assert visible.tenant == 7
+    assert visible.ownership == .Only(11)
+    assert visible.contains(mine())
+    assert !visible.contains(theirs())
+    assert !visible.contains(Record { tenant: 8, owner: 11 })
+    assert scope_for(editor(), rules, "destroy", "event") is .None
+}
+
+test "specific denials override broad grants in either order" {
+    let broad = Rule.Allow("manage", "event", .Tenant)
+    let block = Rule.Deny("approve", "event", .Owned)
+    let one: Vec<Rule> = [broad.clone(), block.clone()]
+    let two: Vec<Rule> = [block.clone(), broad.clone()]
+    for rules in [one, two] {
+        let approved = scope_for(editor(), rules, "approve", "event") ?? fail Denied {}
+        assert approved.ownership == .Except(11)
+        assert !can(editor(), rules, "approve", "event", mine())
+        assert can(editor(), rules, "approve", "event", theirs())
+        assert can(editor(), rules, "update", "event", mine())
+    }
+    assert scope_for(editor(), [broad, .Deny("manage", "event", .Tenant)], "approve", "event") is .None
+    assert scope_for(editor(), [block, .Allow("approve", "event", .Owned)], "approve", "event") is .None
+}
+
+@derive(Copy, Eq)
+priv struct Event {
+    id: u64
+    row: Record
+}
+
+test "accessible_by keeps order and uses the same restrictions as authorize" {
+    let rows = [Event { id: 25, row: mine() }, Event { id: 64, row: theirs() },
+        Event { id: 1, row: Record { tenant: 8, owner: 11 } }, Event { id: 5, row: mine() }]
+    let rules: Vec<Rule> = [.Allow("read", "event", .Tenant), .Allow("update", "event", .Owned),
+        .Deny("create", "event", .Tenant), .Deny("approve", "event", .Owned), .Allow("approve", "event", .Tenant)]
+    let editable = accessible_by(editor(), rules, "update", "event", rows, |e: Event| e.row)
+    assert editable == [rows[0], rows[3]]
+    for action in ["read", "update", "create", "approve", "destroy"] {
+        let filtered = accessible_by(editor(), rules, action, "event", rows, |e: Event| e.row)
+        for event in rows {
+            assert filtered.contains(event) == ((try authorize(editor(), rules, action, "event", event.row)) is .Ok(_))
+        }
+    }
+}
+
+test "a new decision observes a revoked membership or a removed role" {
+    let rules: Vec<Rule> = [.Allow("deliver", "event", .Owned)]
+    assert can(editor(), rules, "deliver", "event", mine())
+    let revoked = Actor { id: 11, tenant: 7, active: false }
+    assert !can(revoked, rules, "deliver", "event", mine())
+    assert !can(editor(), [], "deliver", "event", mine())
+}
+
+test "invalid declarations and ambiguous checks fail closed" {
+    for bad in ["", "event*", "Event", "event ", "9news", "sales.event", std.text.repeat("x", 65)] {
+        let rules: Vec<Rule> = [.Allow("manage", "event", .Tenant)]
+        assert scope_for(editor(), rules, bad, "event") is .None
+        assert scope_for(editor(), rules, "read", bad) is .None
+        assert scope_for(editor(), [.Allow("manage", "event", .Tenant),
+            .Deny(bad.clone(), "event", .Owned)], "read", "event") is .None
+        assert scope_for(editor(), [.Allow("manage", "event", .Tenant),
+            .Deny("read", bad.clone(), .Owned)], "read", "event") is .None
+    }
+    assert scope_for(editor(), [.Allow("manage", "event", .Tenant)], "manage", "event") is .None
+}
