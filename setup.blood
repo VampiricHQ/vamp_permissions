@@ -1,0 +1,5 @@
+namespace vamp_permissions.setup
+
+pub const SUMMARY: str = ""
+
+// The app defines and applies its own policies.

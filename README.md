@@ -4,6 +4,8 @@ Define CanCanCan-style abilities in a Vampiric policy. One decision drives contr
 
 ## Install
 
+The CLI skips the [local setup](https://github.com/VampiricHQ/web/blob/main/CONTRIBUTING.md#extension-setup) prompt because [setup.blood](setup.blood) declares no tasks. Define rules in the app and apply them when reading or changing records.
+
 Run in a Vampiric app on Blood 0.0.24.
 
 ```sh
